@@ -198,6 +198,61 @@ def _list_snapshots(prefix, con):
     return sorted(set(dates), reverse=True)
 
 
+# ---------------------------------------------------------------------------
+# Metadata releases — mouse biology, procedures and docDB session metadata, built on demand
+# under <prefix>/metadata/<YYYYMMDD>/ (see build.metadata.build_metadata_release)
+# ---------------------------------------------------------------------------
+
+METADATA_TABLES = ("subject_table", "procedure_table", "session_metadata")
+
+
+def list_metadata_releases(prefix=None, con=None):
+    """Return the metadata release ids under ``<prefix>/metadata/``, newest first."""
+    prefix = (prefix or PROD_S3_PREFIX).rstrip("/")
+    try:
+        rows = _conn(con).sql(
+            f"SELECT file FROM glob('{prefix}/metadata/*/subject_table.parquet')").df()
+    except Exception:
+        return []
+    releases = rows["file"].str.extract(r"/metadata/([^/]+)/")[0].dropna()
+    return sorted(set(releases), reverse=True)
+
+
+def read_metadata(table="subject_table", release=None, prefix=None, con=None):
+    """Read one table of a metadata release as a DataFrame.
+
+    Metadata releases are versioned separately from the behaviour snapshots, so this ignores
+    :func:`use_snapshot`. Pin ``release`` for reproducible analyses; ``None`` reads the newest.
+    Join on ``(institute, subject_id)`` for mice — never ``subject_id`` alone, since Janelia and
+    Allen ids overlap — and on ``_session_id`` for sessions::
+
+        subjects = db.read_metadata("subject_table", release="20261212")
+        sessions = db.select_sessions(columns=["institute"]).merge(
+            subjects, on=["institute", "subject_id"], how="left")
+
+    Parameters
+    ----------
+    table : str
+        One of ``"subject_table"``, ``"procedure_table"``, ``"session_metadata"``.
+    release : str, optional
+        Release id ``YYYYMMDD``; default the newest under ``prefix``.
+    prefix : str, optional
+        Database prefix (default: the production S3 prefix).
+    con : duckdb connection, optional
+        DuckDB connection to run on (default: the module connection).
+    """
+    if table not in METADATA_TABLES:
+        raise ValueError(f"table must be one of {METADATA_TABLES}, got {table!r}")
+    prefix = (prefix or PROD_S3_PREFIX).rstrip("/")
+    if release is None:
+        releases = list_metadata_releases(prefix, con)
+        if not releases:
+            raise FileNotFoundError(f"no metadata release under {prefix}/metadata/")
+        release = releases[0]
+    return _conn(con).sql(
+        f"SELECT * FROM read_parquet('{prefix}/metadata/{release}/{table}.parquet')").df()
+
+
 def _db_status(name, base, con):
     """Status row for one database rooted at ``base`` (the live prefix or a snapshot dir)."""
     session_path = f"{base}/session_table.parquet"
