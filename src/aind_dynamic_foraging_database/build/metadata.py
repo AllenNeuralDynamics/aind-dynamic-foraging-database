@@ -31,6 +31,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -38,6 +39,8 @@ import duckdb
 import pandas as pd
 
 from aind_dynamic_foraging_database.build.parquet_builder import (
+    _map_co_stage,
+    _parse_co_curriculum,
     _write_dataframe_as_parquet,
     _write_json,
 )
@@ -51,14 +54,33 @@ METADATA_SERVICE_URL = "http://aind-metadata-service"
 START_TIME_TOLERANCE = pd.Timedelta("2min")
 LOCAL_TZ = "America/Los_Angeles"  # session_table.session_start_time is local wall-clock time
 
-_SESSION_COLUMNS = ["_session_id", "subject_id", "session_date", "institute",
-                    "co_asset_id", "session_start_time", "session_end_time", "trainer"]
+# Metadata columns copied from the session table (Han's pipeline) into session_metadata, so one
+# table holds all per-session metadata. Old sessions have no docDB record and rely on these.
+PIPELINE_COLUMNS = [
+    "hardware", "rig_type", "room", "rig", "trainer", "PI", "task", "curriculum_name",
+    "curriculum_version", "current_stage_actual", "session_run_time_in_min", "base_weight",
+    "target_weight", "weight_after", "water_in_session_foraging", "water_in_session_manual",
+    "water_in_session_total", "water_after_session", "water_day_total",
+    "laser_1_target_areas", "laser_2_target_areas", "laser_1_calibration_power",
+    "laser_2_calibration_power", "experiment_description", "notes", "commit_ID",
+]
+# 'None' in these means "off curriculum", not missing, so it is kept.
+_OFF_CURRICULUM_COLUMNS = ("curriculum_name", "curriculum_version", "current_stage_actual")
+_SENTINELS = ("None", "none", "NA", "nan", "NaN", "null", "")
+_SESSION_COLUMNS = ["_session_id", "subject_id", "session_date", "institute", "co_asset_id",
+                    "session", "session_start_time", "session_end_time"] + PIPELINE_COLUMNS
 _DOCDB_PROJECTION = {
     "name": 1, "created": 1, "external_links": 1, "subject": 1, "procedures": 1,
     "data_description.project_name": 1, "data_description.investigators": 1,
     "data_description.modality": 1, "session.session_start_time": 1,
     "session.session_end_time": 1, "acquisition.acquisition_start_time": 1,
-    "acquisition.acquisition_end_time": 1,
+    "acquisition.acquisition_end_time": 1, "session.experimenter_full_name": 1,
+    "session.animal_weight_post": 1, "session.session_type": 1, "session.rig_id": 1,
+    "session.stimulus_epochs.output_parameters.water": 1,
+    "session.stimulus_epochs.output_parameters.weight": 1,
+    "session.stimulus_epochs.output_parameters.meta": 1,
+    "session.stimulus_epochs.output_parameters.task_parameters.stage_in_use": 1,
+    "session.stimulus_epochs.output_parameters.task_parameters.curriculum_in_use": 1,
 }
 
 
@@ -279,6 +301,34 @@ def _local_time(value):
     return ts
 
 
+def _wall_clock(value):
+    """Return the local wall-clock time of a session-table timestamp string, or None.
+
+    The first 19 characters are the clock time as recorded: bonsai strings carry a correct
+    offset; AIND bpod strings are labelled ``+00:00`` but are Pacific local time (Janelia's time
+    zone is unconfirmed); bpod end times have a Unix timestamp glued onto the seconds.
+    """
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    ts = pd.to_datetime(str(value)[:19], errors="coerce")
+    return None if pd.isna(ts) else ts
+
+
+def _name_time(record):
+    """Return the date-time encoded in a docDB asset name (``..._YYYY-MM-DD_HH-MM-SS``), or None."""
+    m = re.search(r"_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})", str(record.get("name")))
+    return pd.Timestamp(f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}") if m else None
+
+
+def _id_time(session):
+    """Return the date-time in a ``_session_id`` (``<subject>_<date>_<HHMMSS>``), or None."""
+    suffix = str(session["_session_id"]).rsplit("_", 1)[-1]
+    if not suffix.isdigit() or len(suffix) > 6:
+        return None
+    return pd.to_datetime(f"{session['session_date']} {suffix.zfill(6)}", format="%Y-%m-%d %H%M%S",
+                          errors="coerce")
+
+
 def _record_interval(record):
     """Return a record's (start, end) as local, tz-naive times; either may be None."""
     session = record.get("session") or {}
@@ -384,21 +434,81 @@ def _modalities(record):
 def _session_candidates(session, candidates):
     """Return (near, overlap) docDB records for one session row.
 
-    ``near``: ``(time offset, record)`` for records starting within :data:`START_TIME_TOLERANCE`.
+    ``near``: ``(time offset, record)`` for records starting within :data:`START_TIME_TOLERANCE`,
+    by recorded start time or by the times encoded in the session id and the asset name (the
+    session table's start can run minutes after the acquisition's).
     ``overlap``: records whose [start, end] overlaps the session's [start, end].
     """
-    start = pd.to_datetime(str(session["session_start_time"])[:19], errors="coerce")
-    end = pd.to_datetime(str(session["session_end_time"])[:19], errors="coerce")
-    if pd.isna(start):
-        return [], []
-    near = [(abs(a - start), r) for a, _, r in candidates if abs(a - start) <= START_TIME_TOLERANCE]
-    overlap = [r for a, b, r in candidates
-               if b is not None and not pd.isna(end) and a <= end and b >= start]
+    start = _wall_clock(session["session_start_time"])
+    end = _wall_clock(session["session_end_time"])
+    id_time = _id_time(session)
+    near, overlap = [], []
+    for a, b, name_time, rec in candidates:
+        gaps = [abs(a - start)] if start is not None else []
+        if id_time is not None and name_time is not None:
+            gaps.append(abs(name_time - id_time))
+        if gaps and min(gaps) <= START_TIME_TOLERANCE:
+            near.append((min(gaps), rec))
+        if b is not None and start is not None and end is not None and a <= end and b >= start:
+            overlap.append(rec)
     return near, overlap
 
 
+def _docdb_session_values(record):
+    """Return session-table-style metadata from a docDB 1.x ``session`` record (empty if none).
+
+    Used only to fill sessions that have no session-table (pipeline) value.
+    """
+    session = (record or {}).get("session") or {}
+    if not session:
+        return {}
+    epoch = (session.get("stimulus_epochs") or [{}])[0] or {}
+    out = epoch.get("output_parameters") or {}
+    water, weight = out.get("water") or {}, out.get("weight") or {}
+    task = out.get("task_parameters") or {}
+    values = {
+        "trainer": ", ".join(session.get("experimenter_full_name") or []) or None,
+        "rig": (out.get("meta") or {}).get("box") or session.get("rig_id"),
+        "task": session.get("session_type"),
+        "weight_after": _num(session.get("animal_weight_post")) or _num(weight.get("weight_after")),
+        "base_weight": _num(weight.get("base_weight")),
+        "target_weight": _num(weight.get("target_weight")),
+        "session_run_time_in_min": _num((out.get("meta") or {}).get("session_run_time_in_min")),
+    }
+    for key in ("water_in_session_foraging", "water_in_session_manual", "water_in_session_total",
+                "water_after_session", "water_day_total"):
+        values[key] = _num(water.get(key))
+    if task.get("stage_in_use") is not None:
+        values["current_stage_actual"] = _map_co_stage(task.get("stage_in_use"))
+    if task.get("curriculum_in_use") is not None:
+        name, version = _parse_co_curriculum(task.get("curriculum_in_use"))
+        values["curriculum_name"], values["curriculum_version"] = name, version
+    return {k: (None if v is pd.NA else v) for k, v in values.items()}
+
+
+def _clean(column, value):
+    """Return a session-table value with placeholder strings ('None', 'NA', '') as None.
+
+    'None' is kept in the curriculum columns, where it means "off curriculum".
+    """
+    if value is None or value is pd.NA or (isinstance(value, float) and pd.isna(value)):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if value in _SENTINELS and not (value == "None" and column in _OFF_CURRICULUM_COLUMNS):
+            return None
+    return value
+
+
 def build_session_metadata(sessions, records):
-    """Return one row per session with its docDB link, project, investigators and modalities.
+    """Return one row per session: all per-session metadata, from the session table and docDB.
+
+    The :data:`PIPELINE_COLUMNS` are copied from the session table (placeholder strings become
+    None; ``trainer`` spellings are merged; a leading ``v`` is dropped from
+    ``curriculum_version``). Where the session table has no value, the linked docDB record fills
+    it, and ``filled_from_docdb`` lists those columns; ``pipeline_row`` is False for sessions the
+    pipeline never processed. ``start_time_local`` / ``end_time_local`` are the rig's wall-clock
+    times.
 
     Project and investigators come from the linked record. The modality flags are the union over
     every asset of that session: the linked record, its raw counterpart (processed records can
@@ -414,7 +524,7 @@ def build_session_metadata(sessions, records):
         start, end = _record_interval(rec)
         sid = str((rec.get("subject") or {}).get("subject_id") or "")
         if start is not None and sid:
-            by_subject[sid].append((start, end, rec))
+            by_subject[sid].append((start, end, _name_time(rec), rec))
 
     rows = []
     for s in sessions.to_dict("records"):
@@ -435,7 +545,7 @@ def build_session_metadata(sessions, records):
         desc = (rec or {}).get("data_description") or {}
         investigators = [i.get("name") if isinstance(i, dict) else str(i)
                          for i in desc.get("investigators") or []]
-        rows.append({
+        row = {
             "_session_id": s["_session_id"],
             "institute": s["institute"],
             "subject_id": s["subject_id"],
@@ -446,9 +556,38 @@ def build_session_metadata(sessions, records):
             "has_fib": "fib" in modalities if rec else None,
             "has_behavior_videos": "behavior-videos" in modalities if rec else None,
             "has_ecephys": "ecephys" in modalities if rec else None,
-            "trainer_normalized": normalize_trainer(s["trainer"]),
-        })
+        }
+        row.update(_pipeline_values(s, rec))
+        rows.append(row)
     return pd.DataFrame(rows)
+
+
+def _pipeline_values(session, record):
+    """Return the session-table metadata of one session, gaps filled from its docDB record."""
+    pipeline_row = _clean("session", session.get("session")) is not None
+    docdb = _docdb_session_values(record)
+    start, end = _record_interval(record) if record else (None, None)
+    values = {
+        "pipeline_row": pipeline_row,
+        "start_time_local": _wall_clock(session.get("session_start_time")) or start,
+        "end_time_local": _wall_clock(session.get("session_end_time")) or end,
+    }
+    filled = []
+    for column in PIPELINE_COLUMNS:
+        value = _clean(column, session.get(column))
+        if value is None and docdb.get(column) is not None:
+            value = docdb[column]
+            filled.append(column)
+        values[column] = value
+    if not pipeline_row and docdb.get("rig"):  # docDB box name ("446-6-D"), as the pipeline uses
+        values["rig"] = docdb["rig"]
+        filled.append("rig")
+    values["filled_from_docdb"] = ",".join(sorted(set(filled))) or None
+    values["trainer"] = normalize_trainer(values["trainer"])
+    version = values["curriculum_version"]
+    if isinstance(version, str) and re.match(r"^v\d", version):
+        values["curriculum_version"] = version[1:]
+    return values
 
 
 # ---------------------------------------------------------------------------
@@ -495,8 +634,11 @@ def build_metadata_release(release=None, prefix=PROD_S3_PREFIX, session_table=SE
     if not overwrite and _exists(f"{dest}/subject_table.parquet"):
         raise FileExistsError(f"metadata release already exists: {dest}")
 
-    cols = ", ".join(_SESSION_COLUMNS)
+    present = set(duckdb.sql(f"DESCRIBE SELECT * FROM read_parquet('{session_table}')")
+                  .df()["column_name"])
+    cols = ", ".join(f'"{c}"' for c in _SESSION_COLUMNS if c in present)
     sessions = duckdb.sql(f"SELECT {cols} FROM read_parquet('{session_table}')").df()
+    sessions = sessions.reindex(columns=_SESSION_COLUMNS)
     sessions["subject_id"] = sessions["subject_id"].astype(str)
     aind_ids = sorted(sessions.loc[sessions.institute == "AIND", "subject_id"].unique())
     records = fetch_records(aind_ids)
