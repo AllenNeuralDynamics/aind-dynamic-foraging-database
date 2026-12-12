@@ -196,6 +196,30 @@ Queries then use `union_by_name=true` to merge any remaining per-reader column d
 
 ---
 
+## Metadata release (`build.metadata`)
+
+Built on demand, not by the daily update. It reads the session table to list the mice and
+sessions, pulls docDB (subject, procedures, data_description, start times) for AIND mice, falls
+back to the AIND metadata service for AIND mice docDB lacks, and writes
+`<prefix>/metadata/<YYYYMMDD>/` (`subject_table`, `procedure_table`, `session_metadata`,
+`metadata_manifest.json`). It never writes the session table or a snapshot, and
+`create_snapshot` does not copy `metadata/`.
+
+```bash
+# build locally to inspect (the metadata service is on the Allen network)
+python -m aind_dynamic_foraging_database.build.metadata --release 20261212 \
+    --out-dir /tmp/dfdb/metadata/20261212
+# or straight to the production prefix (needs S3 write credentials)
+python -m aind_dynamic_foraging_database.build.metadata --release 20261212
+```
+
+Rules: only `institute == "AIND"` mice are looked up (ids overlap with Janelia); subject from the
+latest docDB record; procedures from the docDB record with the most steps; a service birth date
+after the first session is rejected; sessions link by `co_asset_id` -> `external_links`, else by
+start time within 2 min. A release refuses to overwrite itself unless `--overwrite`.
+
+---
+
 ## `aind-df-build` CLI reference
 
 | Flag | Default | Meaning |

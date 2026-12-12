@@ -259,6 +259,44 @@ Each build records its own provenance under the database prefix, so every snapsh
 
 ---
 
+## Metadata releases (mouse biology, procedures, docDB session metadata)
+
+Who each mouse is and what was done to it: sex, birth date, genotype, breeding and housing,
+surgeries (virus, target, coordinates) and water restriction, plus per-session project,
+investigators and recording modalities. These come from docDB and the AIND metadata service, and
+are published as **dated releases** under `metadata/<YYYYMMDD>/`, separate from the behaviour
+tables and snapshots. Mouse metadata does not change, so any release joins onto any snapshot.
+
+| Table | Grain | Key |
+|---|---|---|
+| `subject_table` | one row per mouse | `institute, subject_id` |
+| `procedure_table` | one row per procedure step | `institute, subject_id, procedure_index, step_index` |
+| `session_metadata` | one row per session | `_session_id` |
+
+```python
+import pandas as pd
+import aind_dynamic_foraging_database as db
+
+db.list_metadata_releases()                       # e.g. ['20261212']
+subjects = db.read_metadata("subject_table", release="20261212")
+sessions = db.select_sessions(columns=["institute"], snapshot="20260603").merge(
+    subjects, on=["institute", "subject_id"], how="left")
+sessions["age_days"] = (pd.to_datetime(sessions.session_date)
+                        - pd.to_datetime(sessions.date_of_birth)).dt.days
+```
+
+- **Join mice on `(institute, subject_id)`, never `subject_id` alone:** Janelia and Allen ids
+  overlap. Janelia mice have no metadata (`metadata_source == "missing"`).
+- `metadata_source` / `procedures_source` say where each mouse's values came from (`docdb`,
+  `metadata_service`, `missing`); `raw_subject_json` / `raw_procedures_json` keep the full records.
+- `session_metadata.docdb_link` says how the session was matched to docDB (`co_asset_id`,
+  `start_time` within 2 min, or null). `has_fib` / `has_behavior_videos` / `has_ecephys` come from
+  docDB and replace the session table's `has_video` / `has_ephys`. `trainer_normalized` merges
+  spellings such as `bowen.tan` / `Bowen Tan`.
+- Pin `release=` in analyses; `read_metadata` ignores `use_snapshot`.
+
+---
+
 ## Native SQL (what the helpers are built on)
 
 The table paths are importable:
