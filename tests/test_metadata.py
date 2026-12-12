@@ -55,13 +55,25 @@ RECORDS = [
      "data_description": {"project_name": "Proj A", "investigators": [{"name": "PI One"}],
                           "modality": [{"abbreviation": "behavior"},
                                        {"abbreviation": "fib"}]},
-     "session": {"session_start_time": "2024-05-01T10:00:00-07:00"}},
+     "session": {"session_start_time": "2024-05-01T10:00:00-07:00",
+                 "experimenter_full_name": ["Someone Else"],
+                 "stimulus_epochs": [{"output_parameters": {"water": {"water_day_total": 9.9}}}]}},
     # mouse 200: 2.x records, linked by start time (no co_asset_id in the session table)
     {"name": "behavior_200_2024-05-03_09-00-00", "created": "2024-05-03",
      "subject": SUBJECT_V2, "procedures": PROCEDURES_V2,
      "data_description": {"project_name": "Proj B",
                           "modality": [{"abbreviation": "behavior-videos"}]},
-     "acquisition": {"acquisition_start_time": "2024-05-03T09:00:30-07:00"}},
+     "session": {"session_start_time": "2024-05-03T09:00:30-07:00",
+                 "session_end_time": "2024-05-03T10:15:00-07:00",
+                 "experimenter_full_name": ["bowen.tan"], "animal_weight_post": "21.5",
+                 "session_type": "Uncoupled Baiting", "rig_id": "446_6D_20250107",
+                 "stimulus_epochs": [{"output_parameters": {
+                     "water": {"water_day_total": 1.1}, "meta": {"box": "446-6-D"},
+                     "task_parameters": {"stage_in_use": "final",
+                                         "curriculum_in_use": "Uncoupled Baiting (v2.3@1.0)"}}}]}},
+    {"name": "behavior_500_2024-06-01_12-57-50", "created": "2024-06-02",
+     "subject": {"subject_id": "500"}, "data_description": {"project_name": "Proj C"},
+     "session": {"session_start_time": "2024-06-01T12:57:50-07:00"}},
     # a separate ephys asset of the same session (same start), and one from later that day
     # an ephys recording that starts 10 min early and spans the session
     {"name": "ecephys_200_2024-05-03_08-50-00", "created": "2024-05-04",
@@ -78,18 +90,35 @@ RECORDS = [
 ]
 
 SESSIONS = pd.DataFrame([
-    # (_session_id, subject_id, session_date, institute, co_asset_id, start, end, trainer)
-    ["100_2024-05-01_100000", "100", "2024-05-01", "AIND", "co-abc",
-     "2024-05-01 10:00:00", "2024-05-01 11:15:00", "bowen.tan"],
-    ["200_2024-05-03_090000", "200", "2024-05-03", "AIND", None,
-     "2024-05-03 09:00:00", "2024-05-03 10:15:00", "Bowen  Tan"],
-    ["300_2023-01-05_080000", "300", "2023-01-05", "AIND", None,
-     "2023-01-05 08:00:00", None, "None"],
-    ["400_2023-06-01_080000", "400", "2023-06-01", "AIND", None,
-     "2023-06-01 08:00:00", None, None],
-    ["300_2019-09-11_135646", "300", "2019-09-11", "Janelia", None,
-     "2019-09-11 13:56:46", None, "Han Hou"],
-], columns=md._SESSION_COLUMNS)
+    # pipeline row; co-linked; values copied (cleaned) and preferred over docDB's
+    {"_session_id": "100_2024-05-01_100000", "subject_id": "100", "session_date": "2024-05-01",
+     "institute": "AIND", "co_asset_id": "co-abc", "session": 5.0,
+     "session_start_time": "2024-05-01 10:00:00.5-07:00",
+     "session_end_time": "2024-05-01 11:15:00.123456", "trainer": "bowen.tan", "room": "446",
+     "curriculum_version": "v2.3", "current_stage_actual": "STAGE_FINAL",
+     "water_day_total": 1.2, "notes": " \n"},
+    # never processed by the pipeline: filled from its docDB record
+    {"_session_id": "200_2024-05-03_090000", "subject_id": "200", "session_date": "2024-05-03",
+     "institute": "AIND", "co_asset_id": None, "session": None,
+     "session_start_time": "2024-05-03 09:00:00", "session_end_time": "2024-05-03 10:15:00"},
+    # placeholders become None, except off-curriculum 'None'
+    {"_session_id": "300_2023-01-05_080000", "subject_id": "300", "session_date": "2023-01-05",
+     "institute": "AIND", "co_asset_id": None, "session": 1.0,
+     "session_start_time": "2023-01-05 08:00:00", "trainer": "None", "room": "NA",
+     "current_stage_actual": "None", "PI": ""},
+    {"_session_id": "400_2023-06-01_080000", "subject_id": "400", "session_date": "2023-06-01",
+     "institute": "AIND", "co_asset_id": None, "session": 1.0,
+     "session_start_time": "2023-06-01 08:00:00"},
+    # Janelia bpod: start labelled UTC but local; end has a Unix timestamp glued on
+    {"_session_id": "300_2019-09-11_135646", "subject_id": "300", "session_date": "2019-09-11",
+     "institute": "Janelia", "co_asset_id": None, "session": 3.0,
+     "session_start_time": "2019-09-11 13:56:46+00:00",
+     "session_end_time": "2019-09-11 15:03:18.1568214198", "trainer": "Han Hou", "room": "NA"},
+    # table start runs 6 min after the acquisition; the session-id time still matches
+    {"_session_id": "500_2024-06-01_125753", "subject_id": "500", "session_date": "2024-06-01",
+     "institute": "AIND", "co_asset_id": None, "session": 2.0,
+     "session_start_time": "2024-06-01 13:04:02-07:00", "trainer": "Ella Hilton"},
+])
 
 SERVICE = {
     ("300", "subject"): {"subject_id": "300", "sex": "Male", "date_of_birth": "2022-10-01",
@@ -229,15 +258,38 @@ class TestRelease(unittest.TestCase):
 
         sess = query.read_metadata("session_metadata", prefix=self.prefix).set_index(
             "_session_id")
+        self.assertEqual(len(sess), len(SESSIONS))
         a = sess.loc["100_2024-05-01_100000"]
         self.assertEqual((a.docdb_link, a.project_name, a.investigators, a.has_fib,
-                          a.has_behavior_videos, a.trainer_normalized),
+                          a.has_behavior_videos, a.trainer),
                          ("co_asset_id", "Proj A", "PI One", True, True, "Bowen Tan"))
+        # pipeline values win over docDB's; light cleaning only
+        self.assertEqual((a.pipeline_row, a.water_day_total, a.room, a.curriculum_version,
+                          a.current_stage_actual), (True, 1.2, "446", "2.3", "STAGE_FINAL"))
+        self.assertTrue(pd.isna(a.filled_from_docdb))
+        self.assertTrue(pd.isna(a.notes))
+        self.assertEqual(str(a.start_time_local), "2024-05-01 10:00:00")
         b = sess.loc["200_2024-05-03_090000"]
         self.assertEqual((b.docdb_link, b.docdb_name, b.project_name, b.has_behavior_videos,
-                          b.has_ecephys, b.has_fib, b.trainer_normalized),
+                          b.has_ecephys, b.has_fib, b.trainer),
                          ("start_time", "behavior_200_2024-05-03_09-00-00", "Proj B", True,
                           True, False, "Bowen Tan"))
+        # no pipeline row: filled from docDB (box name for rig, pipeline-style stage/version)
+        self.assertEqual((b.pipeline_row, b.rig, b.task, b.weight_after, b.water_day_total,
+                          b.current_stage_actual, b.curriculum_name, b.curriculum_version),
+                         (False, "446-6-D", "Uncoupled Baiting", 21.5, 1.1, "STAGE_FINAL",
+                          "Uncoupled Baiting", "2.3"))
+        self.assertEqual(b.filled_from_docdb, "current_stage_actual,curriculum_name,"
+                         "curriculum_version,rig,task,trainer,water_day_total,weight_after")
+        c = sess.loc["300_2023-01-05_080000"]
+        self.assertTrue(pd.isna(c.trainer) and pd.isna(c.room) and pd.isna(c.PI))
+        self.assertEqual(c.current_stage_actual, "None")  # off curriculum, kept
+        j = sess.loc["300_2019-09-11_135646"]
+        self.assertEqual((str(j.start_time_local), str(j.end_time_local), j.trainer),
+                         ("2019-09-11 13:56:46", "2019-09-11 15:03:18", "Han Hou"))
+        e = sess.loc["500_2024-06-01_125753"]  # linked by the session-id time
+        self.assertEqual((e.docdb_link, e.project_name, e.trainer),
+                         ("start_time", "Proj C", "Ella Hilton"))
         self.assertTrue(pd.isna(sess.loc["300_2023-01-05_080000", "docdb_link"]))
         self.assertTrue(pd.isna(sess.loc["300_2019-09-11_135646", "has_fib"]))
 
@@ -257,7 +309,8 @@ class TestRelease(unittest.TestCase):
         self._build(use_metadata_service=False)
         subj = query.read_metadata("subject_table", prefix=self.prefix)
         self.assertEqual(self.service.calls, [])
-        self.assertEqual((subj.metadata_source == "missing").sum(), 3)
+        # AIND 300, 400, 500 and Janelia 300
+        self.assertEqual((subj.metadata_source == "missing").sum(), 4)
 
     def test_read_errors_and_snapshot_excludes_metadata(self):
         """Unknown table / no release raise; snapshots do not copy metadata/."""

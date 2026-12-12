@@ -291,10 +291,20 @@ sessions["age_days"] = (pd.to_datetime(sessions.session_date)
   `metadata_service`, `missing`). `procedure_table.raw_step_json` keeps each full surgery step
   (volumes, titers, coordinates). Whole subject / procedures records are not kept, since they
   name surgeons and staff ids; query docDB for those.
+- `session_metadata` holds **all per-session metadata in one table**: the session table's metadata
+  columns (rig, room, trainer, PI, task, curriculum, weights, water, laser targets, notes, task-code
+  commit) plus docDB's project, investigators and modalities. Session-table values always win;
+  docDB fills only their gaps, and `filled_from_docdb` lists which columns it filled. Sessions the
+  pipeline never processed have `pipeline_row == False`. Old sessions rely on session-table values.
+  Copied values are lightly cleaned: placeholder strings (`'NA'`, `''`, `'nan'`) become null
+  (`'None'` is kept in the curriculum columns, where it means off-curriculum), `trainer` spellings
+  are merged (`bowen.tan` / `Bowen Tan`), and `curriculum_version` drops a leading `v`.
+  `start_time_local` / `end_time_local` are the clock times as recorded, without the session table's
+  UTC offsets: AIND bpod times are labelled `+00:00` but are Pacific local time; the Janelia time
+  zone is unconfirmed. Numbers are copied as they are, outliers included.
 - `session_metadata.docdb_link` says how the session was matched to docDB (`co_asset_id`,
   `start_time` within 2 min, or null). `has_fib` / `has_behavior_videos` / `has_ecephys` come from
-  docDB and replace the session table's `has_video` / `has_ephys`. `trainer_normalized` merges
-  spellings such as `bowen.tan` / `Bowen Tan`.
+  docDB and replace the session table's `has_video` / `has_ephys`.
 - Pin `release=` in analyses; `read_metadata` ignores `use_snapshot`.
 
 ---
