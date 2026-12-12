@@ -328,6 +328,8 @@ def build_subject_tables(sessions, records, fetch_service=fetch_metadata_service
     """Return ``(subject_table, procedure_table)`` for every (institute, subject_id) in sessions.
 
     ``fetch_service`` is called only for AIND mice that docDB lacks; pass None to skip it.
+    The whole subject / procedures records are not kept: they name surgeons and staff ids, and
+    releases go to a public bucket. Procedure steps keep ``raw_step_json`` (no such fields).
     """
     first_session = sessions.groupby(["institute", "subject_id"])["session_date"].min()
     subjects = _best_by_subject(records, "subject")
@@ -336,8 +338,7 @@ def build_subject_tables(sessions, records, fetch_service=fetch_metadata_service
     subject_rows, proc_rows = [], []
     for (institute, sid), first_date in first_session.items():
         row = {"institute": institute, "subject_id": sid, "first_session_date": first_date,
-               "metadata_source": "missing", "procedures_source": "missing",
-               "raw_subject_json": None, "raw_procedures_json": None}
+               "metadata_source": "missing", "procedures_source": "missing"}
         if institute == "AIND":
             subject, source = subjects.get(sid), "docdb"
             if parse_subject(subject) is None and fetch_service is not None:
@@ -349,15 +350,13 @@ def build_subject_tables(sessions, records, fetch_service=fetch_metadata_service
                     subject = None
             parsed = parse_subject(subject)
             if parsed:
-                row.update(parsed, metadata_source=source,
-                           raw_subject_json=json.dumps(subject, default=str))
+                row.update(parsed, metadata_source=source)
 
             procs, psource = procedures.get(sid), "docdb"
             if not procs and fetch_service is not None and row["metadata_source"] != "missing":
                 procs, psource = fetch_service(sid, "procedures"), "metadata_service"
             if procs and procs.get("subject_procedures"):
-                row.update(procedures_source=psource,
-                           raw_procedures_json=json.dumps(procs, default=str))
+                row.update(procedures_source=psource)
                 for prow in procedure_rows(procs):
                     proc_rows.append({"institute": institute, "subject_id": sid,
                                       "procedures_source": psource, **prow})
@@ -366,8 +365,7 @@ def build_subject_tables(sessions, records, fetch_service=fetch_metadata_service
     subject_cols = ["institute", "subject_id", "metadata_source", "sex", "date_of_birth",
                     "genotype", "driver_line", "breeding_group", "maternal_id", "paternal_id",
                     "cage_id", "source_organization", "first_session_date",
-                    "subject_schema_version", "procedures_source", "raw_subject_json",
-                    "raw_procedures_json"]
+                    "subject_schema_version", "procedures_source"]
     subject_table = pd.DataFrame(subject_rows).reindex(columns=subject_cols)
     proc_cols = ["institute", "subject_id", "procedures_source", "procedure_index",
                  "procedure_type", "start_date", "end_date", "baseline_weight",
