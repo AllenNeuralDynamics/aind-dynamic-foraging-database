@@ -26,6 +26,9 @@ from aind_dynamic_foraging_database.query import PROD_S3_PREFIX
 
 # Top-level name that holds snapshots; never copied into a snapshot itself.
 _SNAPSHOTS_DIRNAME = "snapshots"
+# Top-level names not copied into a snapshot: snapshots never nest, and metadata releases are
+# already dated and versioned on their own (see build.metadata).
+_NOT_SNAPSHOTTED = (_SNAPSHOTS_DIRNAME, "metadata")
 
 
 def _today_utc() -> str:
@@ -46,7 +49,8 @@ def create_snapshot(date=None, prefix=PROD_S3_PREFIX, *, overwrite=False) -> str
     """Copy the whole database to an immutable snapshot at ``<prefix>/snapshots/<date>/``.
 
     Copies every top-level entry under ``prefix`` (all tables and logs) **except** the
-    ``snapshots/`` directory, so snapshots never nest. On S3 the copy is server-side
+    ``snapshots/`` directory, so snapshots never nest, and ``metadata/``, whose releases are
+    dated on their own. On S3 the copy is server-side
     (no download); a local ``prefix`` is supported too (for tests / dev).
 
     Parameters
@@ -126,7 +130,7 @@ def _write_json(obj, path: str) -> None:
 
 
 def _create_snapshot_s3(prefix: str, dest: str, overwrite: bool) -> None:  # pragma: no cover
-    """Server-side copy each top-level entry (except ``snapshots/``) from ``prefix`` to ``dest``."""
+    """Server-side copy each top-level entry (except ``snapshots/``, ``metadata/``) to ``dest``."""
     import s3fs
 
     fs = s3fs.S3FileSystem(anon=False)
@@ -139,13 +143,13 @@ def _create_snapshot_s3(prefix: str, dest: str, overwrite: bool) -> None:  # pra
         fs.rm(dest_key, recursive=True)
     for entry in fs.ls(prefix[len("s3://"):], detail=False):
         name = entry.rstrip("/").rsplit("/", 1)[-1]
-        if name == _SNAPSHOTS_DIRNAME:
+        if name in _NOT_SNAPSHOTTED:
             continue
         fs.copy(entry, f"{dest_key}/{name}", recursive=True)
 
 
 def _create_snapshot_local(prefix: str, dest: str, overwrite: bool) -> None:
-    """Copy every top-level entry (except ``snapshots/``) from local dir ``prefix`` to ``dest``."""
+    """Copy every top-level entry (except ``snapshots/``, ``metadata/``) to ``dest``."""
     if os.path.exists(dest):
         if not overwrite:
             raise FileExistsError(
@@ -154,7 +158,7 @@ def _create_snapshot_local(prefix: str, dest: str, overwrite: bool) -> None:
         shutil.rmtree(dest)
     os.makedirs(dest, exist_ok=True)
     for name in os.listdir(prefix):
-        if name == _SNAPSHOTS_DIRNAME:
+        if name in _NOT_SNAPSHOTTED:
             continue
         src = os.path.join(prefix, name)
         dst = os.path.join(dest, name)
