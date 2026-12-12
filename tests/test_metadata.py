@@ -1,0 +1,252 @@
+"""
+Tests for the metadata release (build.metadata) and its query helpers.
+
+All data are small hand-written docDB / metadata-service records in the 1.x and 2.x schema
+layouts; the network fetchers are replaced, so no docDB, service or S3 access is needed.
+"""
+
+import os
+import tempfile
+import unittest
+
+import pandas as pd
+
+from aind_dynamic_foraging_database import query
+from aind_dynamic_foraging_database.build import metadata as md
+from aind_dynamic_foraging_database.build.snapshot import create_snapshot
+
+SUBJECT_V1 = {"schema_version": "1.0.3", "subject_id": "100", "sex": "Male",
+              "date_of_birth": "2024-01-01", "genotype": "Dbh-Cre-KI/wt;Ai14(RCL-tdT)/wt ",
+              "breeding_info": {"breeding_group": "G1", "maternal_id": "1",
+                                "paternal_id": "2"},
+              "housing": {"cage_id": "C9"}, "source": {"name": "Allen Institute"}}
+SUBJECT_V2 = {"schema_version": "2.3.1", "subject_id": "200",
+              "subject_details": {"sex": "Female", "date_of_birth": "2024-02-02",
+                                  "genotype": "wt/wt", "source": {"name": "Other"}}}
+PROCEDURES_V1 = {"schema_version": "1.2.1", "subject_procedures": [
+    {"procedure_type": "Surgery", "start_date": "2024-03-01", "procedures": [
+        {"procedure_type": "Nanoject injection", "injection_hemisphere": "Left",
+         "injection_coordinate_ap": "1.10", "injection_coordinate_ml": "-1.2",
+         "injection_coordinate_depth": ["4.0"],
+         "injection_materials": [{"name": "AAV1-hSyn-FLEX-GCaMP8s"}],
+         "targeted_structure": {"acronym": "ACB", "name": "Nucleus accumbens"}},
+        {"procedure_type": "Fiber implant", "probes": [
+            {"stereotactic_coordinate_ap": "1.1", "targeted_structure": {"acronym": "ACB"}}]}]},
+    {"procedure_type": "Water restriction", "start_date": "2024-03-10",
+     "baseline_weight": "28.5", "target_fraction_weight": 85}]}
+PROCEDURES_V2 = {"schema_version": "2.2.1", "subject_procedures": [
+    {"object_type": "Surgery", "start_date": "2024-04-01", "procedures": [
+        {"object_type": "Brain injection", "relative_position": ["Right"],
+         "injection_materials": [{"name": "pAAV-Ef1a-DIO ChRmine-eYFP-WPRE"}],
+         "targeted_structure": None}]}]}
+
+RECORDS = [
+    # mouse 100: 1.x records; an older record with stale genotype must lose to the newer one
+    {"name": "behavior_100_2024-05-01_10-00-00", "created": "2024-05-01",
+     "subject": {**SUBJECT_V1, "genotype": "old"}, "procedures": PROCEDURES_V1},
+    {"name": "behavior_100_2024-05-01_10-00-00_processed_2024-05-02", "created": "2024-05-02",
+     "subject": SUBJECT_V1, "procedures": PROCEDURES_V1,
+     "external_links": {"Code Ocean": ["co-abc"]},
+     "data_description": {"project_name": "Proj A", "investigators": [{"name": "PI One"}],
+                          "modality": [{"abbreviation": "behavior"},
+                                       {"abbreviation": "fib"}]},
+     "session": {"session_start_time": "2024-05-01T10:00:00-07:00"}},
+    # mouse 200: 2.x records, linked by start time (no co_asset_id in the session table)
+    {"name": "behavior_200_2024-05-03_09-00-00", "created": "2024-05-03",
+     "subject": SUBJECT_V2, "procedures": PROCEDURES_V2,
+     "data_description": {"project_name": "Proj B",
+                          "modality": [{"abbreviation": "behavior-videos"}]},
+     "acquisition": {"acquisition_start_time": "2024-05-03T09:00:30-07:00"}},
+]
+
+SESSIONS = pd.DataFrame([
+    # (_session_id, subject_id, session_date, institute, co_asset_id, start, trainer)
+    ["100_2024-05-01_100000", "100", "2024-05-01", "AIND", "co-abc",
+     "2024-05-01 10:00:00", "bowen.tan"],
+    ["200_2024-05-03_090000", "200", "2024-05-03", "AIND", None,
+     "2024-05-03 09:00:00", "Bowen  Tan"],
+    ["300_2023-01-05_080000", "300", "2023-01-05", "AIND", None,
+     "2023-01-05 08:00:00", "None"],
+    ["400_2023-06-01_080000", "400", "2023-06-01", "AIND", None,
+     "2023-06-01 08:00:00", None],
+    ["300_2019-09-11_135646", "300", "2019-09-11", "Janelia", None,
+     "2019-09-11 13:56:46", "Han Hou"],
+], columns=md._SESSION_COLUMNS)
+
+SERVICE = {
+    ("300", "subject"): {"subject_id": "300", "sex": "Male", "date_of_birth": "2022-10-01",
+                         "genotype": "VGAT-ChR2-YFP/wt"},
+    ("300", "procedures"): {"subject_procedures": [
+        {"procedure_type": "Surgery", "start_date": "2022-12-01", "procedures": []}]},
+    # birth date after the first session: must be rejected
+    ("400", "subject"): {"subject_id": "400", "sex": "Female", "date_of_birth": "2024-01-01",
+                         "genotype": "wt/wt"},
+}
+
+
+class FakeService:
+    """Records every call so tests can check who was looked up."""
+
+    def __init__(self):
+        """Start with no calls."""
+        self.calls = []
+
+    def __call__(self, subject_id, kind):
+        """Return the canned record (or None) and log the call."""
+        self.calls.append((subject_id, kind))
+        return SERVICE.get((subject_id, kind))
+
+
+class TestParsing(unittest.TestCase):
+    """Pure parsing helpers."""
+
+    def test_parse_subject_v1_and_v2(self):
+        """Both schema layouts give the same flat fields."""
+        v1 = md.parse_subject(SUBJECT_V1)
+        self.assertEqual((v1["sex"], v1["date_of_birth"], v1["driver_line"], v1["cage_id"]),
+                         ("Male", "2024-01-01", "Dbh-Cre-KI", "C9"))
+        self.assertEqual(v1["genotype"], "Dbh-Cre-KI/wt;Ai14(RCL-tdT)/wt")  # stripped
+        v2 = md.parse_subject(SUBJECT_V2)
+        self.assertEqual((v2["sex"], v2["driver_line"], v2["source_organization"]),
+                         ("Female", "wt", "Other"))
+        self.assertIsNone(md.parse_subject({"subject_id": "1"}))
+        self.assertIsNone(md.parse_subject(None))
+
+    def test_driver_line_and_trainer(self):
+        """Genotype and trainer normalisation."""
+        self.assertEqual(md.driver_line("wt/wt "), "wt")
+        self.assertIsNone(md.driver_line(None))
+        self.assertEqual(md.normalize_trainer("bowen.tan"), "Bowen Tan")
+        self.assertEqual(md.normalize_trainer("Bowen  Tan"), "Bowen Tan")
+        self.assertIsNone(md.normalize_trainer("None"))
+
+    def test_procedure_rows(self):
+        """Steps flatten with materials, targets, side and coordinates; 2.x works too."""
+        rows = md.procedure_rows(PROCEDURES_V1)
+        self.assertEqual(len(rows), 3)
+        inj, fiber, water = rows
+        self.assertEqual((inj["step_type"], inj["materials"], inj["targets"], inj["hemisphere"]),
+                         ("Nanoject injection", "AAV1-hSyn-FLEX-GCaMP8s", "ACB", "Left"))
+        self.assertEqual((inj["ap"], inj["ml"], inj["depth"]), (1.1, -1.2, 4.0))
+        self.assertEqual((fiber["targets"], fiber["ap"]), ("ACB", 1.1))
+        self.assertEqual((water["procedure_type"], water["baseline_weight"],
+                          water["target_fraction_weight"], water["step_index"]),
+                         ("Water restriction", 28.5, 85.0, None))
+        (row,) = md.procedure_rows(PROCEDURES_V2)
+        self.assertEqual((row["procedure_type"], row["step_type"], row["hemisphere"],
+                          row["targets"]), ("Surgery", "Brain injection", "Right", None))
+
+    def test_best_procedures_record(self):
+        """A newer but thinner procedures record loses to an older, richer one."""
+        thin = {"subject_procedures": [{"procedure_type": "Surgery", "procedures": [
+            {"procedure_type": "Headframe"}]}]}
+        records = [
+            {"created": "2024-01-01", "subject": {"subject_id": "1"}, "procedures": PROCEDURES_V1},
+            {"created": "2025-01-01", "subject": {"subject_id": "1"}, "procedures": thin},
+            {"created": "2025-01-01", "subject": {"subject_id": "1"},
+             "procedures": {"subject_procedures": []}},
+        ]
+        self.assertIs(md._best_by_subject(records, "procedures")["1"], PROCEDURES_V1)
+        newer = {**SUBJECT_V1, "genotype": "new"}
+        records = [{"created": "2024", "subject": SUBJECT_V1},
+                   {"created": "2025", "subject": newer}]
+        self.assertIs(md._best_by_subject(records, "subject")["100"], newer)
+
+    def test_code_ocean_ids_layouts(self):
+        """external_links as a dict of lists, a dict of str, or a list of dicts."""
+        self.assertEqual(md._code_ocean_ids({"external_links": {"Code Ocean": ["a"]}}), ["a"])
+        self.assertEqual(md._code_ocean_ids({"external_links": {"Code Ocean": "a"}}), ["a"])
+        self.assertEqual(md._code_ocean_ids(
+            {"external_links": [{"system": "Code Ocean", "url": "a"}]}), ["a"])
+
+
+class TestRelease(unittest.TestCase):
+    """End-to-end build into a local prefix, then read back through the query helpers."""
+
+    def setUp(self):
+        """Write the session table into a temporary database prefix."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.prefix = self.tmp.name
+        self.session_path = os.path.join(self.prefix, "session_table.parquet")
+        SESSIONS.to_parquet(self.session_path, index=False)
+        self.service = FakeService()
+
+    def tearDown(self):
+        """Remove the temporary prefix."""
+        self.tmp.cleanup()
+
+    def _build(self, **kwargs):
+        """Build release 20261212 under the temporary prefix."""
+        return md.build_metadata_release(
+            release="20261212", prefix=self.prefix, session_table=self.session_path,
+            fetch_records=lambda ids: RECORDS, fetch_service=self.service, **kwargs)
+
+    def test_build_and_read(self):
+        """Source precedence, institute scoping, date check, session links and read-back."""
+        dest = self._build()
+        self.assertEqual(dest, f"{self.prefix}/metadata/20261212")
+        self.assertEqual(query.list_metadata_releases(self.prefix), ["20261212"])
+
+        subj = query.read_metadata("subject_table", prefix=self.prefix).set_index(
+            ["institute", "subject_id"])
+        self.assertEqual(subj.loc[("AIND", "100"), "genotype"],
+                         "Dbh-Cre-KI/wt;Ai14(RCL-tdT)/wt")  # newest record wins
+        self.assertEqual(subj.loc[("AIND", "100"), "metadata_source"], "docdb")
+        self.assertEqual(subj.loc[("AIND", "200"), "sex"], "Female")
+        self.assertEqual(subj.loc[("AIND", "300"), "metadata_source"], "metadata_service")
+        self.assertEqual(subj.loc[("AIND", "300"), "procedures_source"], "metadata_service")
+        self.assertEqual(subj.loc[("AIND", "400"), "metadata_source"], "missing")  # rejected
+        self.assertEqual(subj.loc[("Janelia", "300"), "metadata_source"], "missing")
+        # Janelia id 300 shares a number with AIND 300: the service was asked once, as AIND
+        self.assertEqual(self.service.calls.count(("300", "subject")), 1)
+        self.assertNotIn(("100", "subject"), self.service.calls)
+
+        proc = query.read_metadata("procedure_table", release="20261212", prefix=self.prefix)
+        self.assertEqual(sorted(proc.subject_id.unique()), ["100", "200", "300"])
+        self.assertEqual(proc.loc[proc.subject_id == "100", "procedures_source"].iloc[0],
+                         "docdb")
+
+        sess = query.read_metadata("session_metadata", prefix=self.prefix).set_index(
+            "_session_id")
+        a = sess.loc["100_2024-05-01_100000"]
+        self.assertEqual((a.docdb_link, a.project_name, a.investigators, a.has_fib,
+                          a.trainer_normalized), ("co_asset_id", "Proj A", "PI One", True,
+                                                  "Bowen Tan"))
+        b = sess.loc["200_2024-05-03_090000"]
+        self.assertEqual((b.docdb_link, b.has_behavior_videos, b.trainer_normalized),
+                         ("start_time", True, "Bowen Tan"))
+        self.assertTrue(pd.isna(sess.loc["300_2023-01-05_080000", "docdb_link"]))
+        self.assertTrue(pd.isna(sess.loc["300_2019-09-11_135646", "has_fib"]))
+
+    def test_refuse_overwrite_and_bad_release(self):
+        """An existing release is kept unless overwrite=True; bad ids raise."""
+        self._build()
+        with self.assertRaises(FileExistsError):
+            self._build()
+        self._build(overwrite=True)
+        with self.assertRaises(ValueError):
+            md.build_metadata_release(release="2026-12-12", prefix=self.prefix,
+                                      session_table=self.session_path,
+                                      fetch_records=lambda ids: [])
+
+    def test_no_metadata_service(self):
+        """With the service off, docDB-less AIND mice stay missing and it is never called."""
+        self._build(use_metadata_service=False)
+        subj = query.read_metadata("subject_table", prefix=self.prefix)
+        self.assertEqual(self.service.calls, [])
+        self.assertEqual((subj.metadata_source == "missing").sum(), 3)
+
+    def test_read_errors_and_snapshot_excludes_metadata(self):
+        """Unknown table / no release raise; snapshots do not copy metadata/."""
+        with self.assertRaises(FileNotFoundError):
+            query.read_metadata(prefix=self.prefix)
+        with self.assertRaises(ValueError):
+            query.read_metadata("nope", prefix=self.prefix)
+        self._build()
+        snap = create_snapshot("20261213", prefix=self.prefix)
+        self.assertTrue(os.path.exists(os.path.join(snap, "session_table.parquet")))
+        self.assertFalse(os.path.exists(os.path.join(snap, "metadata")))
+
+
+if __name__ == "__main__":
+    unittest.main()
