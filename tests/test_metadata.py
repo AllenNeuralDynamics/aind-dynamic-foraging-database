@@ -38,12 +38,17 @@ PROCEDURES_V2 = {"schema_version": "2.2.1", "subject_procedures": [
     {"object_type": "Surgery", "start_date": "2024-04-01", "procedures": [
         {"object_type": "Brain injection", "relative_position": ["Right"],
          "injection_materials": [{"name": "pAAV-Ef1a-DIO ChRmine-eYFP-WPRE"}],
-         "targeted_structure": None}]}]}
+         "targeted_structure": None},
+        {"object_type": "Probe implant", "device_config": {
+            "primary_targeted_structure": {"acronym": "PL", "name": "Prelimbic area"},
+            "other_targeted_structure": None}}]}]}
 
 RECORDS = [
     # mouse 100: 1.x records; an older record with stale genotype must lose to the newer one
     {"name": "behavior_100_2024-05-01_10-00-00", "created": "2024-05-01",
-     "subject": {**SUBJECT_V1, "genotype": "old"}, "procedures": PROCEDURES_V1},
+     "subject": {**SUBJECT_V1, "genotype": "old"}, "procedures": PROCEDURES_V1,
+     # the raw record lists videos; its processed copy below does not
+     "data_description": {"modality": [{"abbreviation": "behavior-videos"}]}},
     {"name": "behavior_100_2024-05-01_10-00-00_processed_2024-05-02", "created": "2024-05-02",
      "subject": SUBJECT_V1, "procedures": PROCEDURES_V1,
      "external_links": {"Code Ocean": ["co-abc"]},
@@ -57,20 +62,33 @@ RECORDS = [
      "data_description": {"project_name": "Proj B",
                           "modality": [{"abbreviation": "behavior-videos"}]},
      "acquisition": {"acquisition_start_time": "2024-05-03T09:00:30-07:00"}},
+    # a separate ephys asset of the same session (same start), and one from later that day
+    # an ephys recording that starts 10 min early and spans the session
+    {"name": "ecephys_200_2024-05-03_08-50-00", "created": "2024-05-04",
+     "subject": {"subject_id": "200"}, "data_description": {"modality": [
+         {"abbreviation": "ecephys"}]},
+     "session": {"session_start_time": "2024-05-03T08:50:00-07:00",
+                 "session_end_time": "2024-05-03T10:30:00-07:00"}},
+    # a later session that day (must not count) and a stub with no end time, 10 s off
+    {"name": "behavior_200_2024-05-03_16-00-00", "created": "2024-05-04",
+     "subject": {"subject_id": "200"}, "data_description": {"modality": [
+         {"abbreviation": "fib"}]},
+     "session": {"session_start_time": "2024-05-03T16:00:00-07:00",
+                 "session_end_time": "2024-05-03T17:00:00-07:00"}},
 ]
 
 SESSIONS = pd.DataFrame([
-    # (_session_id, subject_id, session_date, institute, co_asset_id, start, trainer)
+    # (_session_id, subject_id, session_date, institute, co_asset_id, start, end, trainer)
     ["100_2024-05-01_100000", "100", "2024-05-01", "AIND", "co-abc",
-     "2024-05-01 10:00:00", "bowen.tan"],
+     "2024-05-01 10:00:00", "2024-05-01 11:15:00", "bowen.tan"],
     ["200_2024-05-03_090000", "200", "2024-05-03", "AIND", None,
-     "2024-05-03 09:00:00", "Bowen  Tan"],
+     "2024-05-03 09:00:00", "2024-05-03 10:15:00", "Bowen  Tan"],
     ["300_2023-01-05_080000", "300", "2023-01-05", "AIND", None,
-     "2023-01-05 08:00:00", "None"],
+     "2023-01-05 08:00:00", None, "None"],
     ["400_2023-06-01_080000", "400", "2023-06-01", "AIND", None,
-     "2023-06-01 08:00:00", None],
+     "2023-06-01 08:00:00", None, None],
     ["300_2019-09-11_135646", "300", "2019-09-11", "Janelia", None,
-     "2019-09-11 13:56:46", "Han Hou"],
+     "2019-09-11 13:56:46", None, "Han Hou"],
 ], columns=md._SESSION_COLUMNS)
 
 SERVICE = {
@@ -132,14 +150,16 @@ class TestParsing(unittest.TestCase):
         self.assertEqual((water["procedure_type"], water["baseline_weight"],
                           water["target_fraction_weight"], water["step_index"]),
                          ("Water restriction", 28.5, 85.0, None))
-        (row,) = md.procedure_rows(PROCEDURES_V2)
+        (row, implant) = md.procedure_rows(PROCEDURES_V2)
+        self.assertEqual((implant["step_type"], implant["targets"]), ("Probe implant", "PL"))
         self.assertEqual((row["procedure_type"], row["step_type"], row["hemisphere"],
                           row["targets"]), ("Surgery", "Brain injection", "Right", None))
 
     def test_best_procedures_record(self):
         """A newer but thinner procedures record loses to an older, richer one."""
+        # thinner = more rows but nothing named (a re-registered old asset)
         thin = {"subject_procedures": [{"procedure_type": "Surgery", "procedures": [
-            {"procedure_type": "Headframe"}]}]}
+            {"procedure_type": "Headframe"}] * 5}]}
         records = [
             {"created": "2024-01-01", "subject": {"subject_id": "1"}, "procedures": PROCEDURES_V1},
             {"created": "2025-01-01", "subject": {"subject_id": "1"}, "procedures": thin},
@@ -210,11 +230,13 @@ class TestRelease(unittest.TestCase):
             "_session_id")
         a = sess.loc["100_2024-05-01_100000"]
         self.assertEqual((a.docdb_link, a.project_name, a.investigators, a.has_fib,
-                          a.trainer_normalized), ("co_asset_id", "Proj A", "PI One", True,
-                                                  "Bowen Tan"))
+                          a.has_behavior_videos, a.trainer_normalized),
+                         ("co_asset_id", "Proj A", "PI One", True, True, "Bowen Tan"))
         b = sess.loc["200_2024-05-03_090000"]
-        self.assertEqual((b.docdb_link, b.has_behavior_videos, b.trainer_normalized),
-                         ("start_time", True, "Bowen Tan"))
+        self.assertEqual((b.docdb_link, b.docdb_name, b.project_name, b.has_behavior_videos,
+                          b.has_ecephys, b.has_fib, b.trainer_normalized),
+                         ("start_time", "behavior_200_2024-05-03_09-00-00", "Proj B", True,
+                          True, False, "Bowen Tan"))
         self.assertTrue(pd.isna(sess.loc["300_2023-01-05_080000", "docdb_link"]))
         self.assertTrue(pd.isna(sess.loc["300_2019-09-11_135646", "has_fib"]))
 

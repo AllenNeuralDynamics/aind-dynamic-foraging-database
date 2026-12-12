@@ -17,9 +17,9 @@ Source rules:
 
 - Only ``institute == "AIND"`` mice are looked up. Janelia and Allen subject ids share one number
   space, so a Janelia id can name a different Allen mouse.
-- Subject comes from the latest docDB record (by ``created``); procedures from the docDB record with
-  the most steps (see :func:`_best_by_subject`). Else both come from the AIND metadata service;
-  a service birth date after the mouse's first session is rejected.
+- Subject comes from the latest docDB record (by ``created``); procedures from the docDB record
+  with the most named targets and materials (see :func:`_best_by_subject`). Else both come from
+  the AIND metadata service; a service birth date after the first session is rejected.
 - A session is linked to docDB by ``co_asset_id`` -> ``external_links["Code Ocean"]`` (exact), else
   by start time within :data:`START_TIME_TOLERANCE`. Never by date alone: some days hold two
   sessions.
@@ -52,12 +52,13 @@ START_TIME_TOLERANCE = pd.Timedelta("2min")
 LOCAL_TZ = "America/Los_Angeles"  # session_table.session_start_time is local wall-clock time
 
 _SESSION_COLUMNS = ["_session_id", "subject_id", "session_date", "institute",
-                    "co_asset_id", "session_start_time", "trainer"]
+                    "co_asset_id", "session_start_time", "session_end_time", "trainer"]
 _DOCDB_PROJECTION = {
     "name": 1, "created": 1, "external_links": 1, "subject": 1, "procedures": 1,
     "data_description.project_name": 1, "data_description.investigators": 1,
     "data_description.modality": 1, "session.session_start_time": 1,
-    "acquisition.acquisition_start_time": 1,
+    "session.session_end_time": 1, "acquisition.acquisition_start_time": 1,
+    "acquisition.acquisition_end_time": 1,
 }
 
 
@@ -184,10 +185,15 @@ def _find_all(obj, key):
             yield from _find_all(item, key)
 
 
+# 1.x steps and probes use ``targeted_structure``; 2.x probe configs use the primary / other keys.
+_TARGET_KEYS = ("targeted_structure", "primary_targeted_structure", "other_targeted_structure")
+
+
 def _structures(step):
     """Return the targeted-structure acronyms (or names) named anywhere in a procedure step."""
     out = []
-    for value in _find_all(step, "targeted_structure"):
+    values = [v for key in _TARGET_KEYS for v in _find_all(step, key)]
+    for value in values:
         for item in value if isinstance(value, list) else [value]:
             if isinstance(item, dict):
                 item = item.get("acronym") or item.get("name")
@@ -263,16 +269,22 @@ def _code_ocean_ids(record):
             if isinstance(link, dict) and link.get("system") == "Code Ocean"]
 
 
-def _record_start(record):
-    """Return a record's session start as local, tz-naive time, or None."""
-    value = ((record.get("session") or {}).get("session_start_time")
-             or (record.get("acquisition") or {}).get("acquisition_start_time"))
+def _local_time(value):
+    """Return a timestamp as local, tz-naive time, or None."""
     if not value:
         return None
     ts = pd.Timestamp(value)
     if ts.tzinfo is not None:
         ts = ts.tz_convert(LOCAL_TZ).tz_localize(None)
     return ts
+
+
+def _record_interval(record):
+    """Return a record's (start, end) as local, tz-naive times; either may be None."""
+    session = record.get("session") or {}
+    acq = record.get("acquisition") or {}
+    return (_local_time(session.get("session_start_time") or acq.get("acquisition_start_time")),
+            _local_time(session.get("session_end_time") or acq.get("acquisition_end_time")))
 
 
 # ---------------------------------------------------------------------------
@@ -283,10 +295,12 @@ def _record_start(record):
 def _best_by_subject(records, field):
     """Map subject_id -> the ``field`` value of its best record.
 
-    Subjects: the latest record (by ``created``). Procedures: the record with the most steps,
-    then the most named targets, then the latest. Records are copies made when each asset was
-    registered, and ``created`` does not track content: a re-registered old asset can carry an
-    older, thinner procedures record (seen for 55 of 690 cohort mice).
+    Subjects: the latest record (by ``created``) with a usable subject. Procedures: the record
+    with the most steps naming a target, then naming a material, then the most steps, then the
+    latest. Records are
+    copies made when each asset was registered, and ``created`` does not track content: a
+    re-registered old asset can carry an older, thinner procedures record (seen for 55 of 690
+    cohort mice).
     """
     best = {}
     for rec in records:
@@ -299,9 +313,12 @@ def _best_by_subject(records, field):
             rows = procedure_rows(value)
             if not rows:
                 continue
-            rank = (len(rows), sum(1 for r in rows if r["targets"]), created)
-        else:
+            rank = (sum(1 for r in rows if r["targets"]), sum(1 for r in rows if r["materials"]),
+                    len(rows), created)
+        elif parse_subject(value) is not None:  # skip stubs that carry only an id
             rank = (created,)
+        else:
+            continue
         if sid not in best or rank > best[sid][0]:
             best[sid] = (rank, value)
     return {sid: value for sid, (_, value) in best.items()}
@@ -360,33 +377,64 @@ def build_subject_tables(sessions, records, fetch_service=fetch_metadata_service
     return subject_table, procedure_table
 
 
+def _modalities(record):
+    """Return the set of modality abbreviations in a record's data_description."""
+    desc = (record or {}).get("data_description") or {}
+    return {m.get("abbreviation") for m in desc.get("modality") or [] if isinstance(m, dict)}
+
+
+def _session_candidates(session, candidates):
+    """Return (near, overlap) docDB records for one session row.
+
+    ``near``: ``(time offset, record)`` for records starting within :data:`START_TIME_TOLERANCE`.
+    ``overlap``: records whose [start, end] overlaps the session's [start, end].
+    """
+    start = pd.to_datetime(str(session["session_start_time"])[:19], errors="coerce")
+    end = pd.to_datetime(str(session["session_end_time"])[:19], errors="coerce")
+    if pd.isna(start):
+        return [], []
+    near = [(abs(a - start), r) for a, _, r in candidates if abs(a - start) <= START_TIME_TOLERANCE]
+    overlap = [r for a, b, r in candidates
+               if b is not None and not pd.isna(end) and a <= end and b >= start]
+    return near, overlap
+
+
 def build_session_metadata(sessions, records):
-    """Return one row per session with its docDB link, project, investigators and modalities."""
-    by_co, by_subject = {}, defaultdict(list)
+    """Return one row per session with its docDB link, project, investigators and modalities.
+
+    Project and investigators come from the linked record. The modality flags are the union over
+    every asset of that session: the linked record, its raw counterpart (processed records can
+    drop the video modality) and any record of the mouse whose recording overlaps the session
+    (e.g. an ``ecephys_...`` asset, which usually starts ~10 min before the behaviour). A record
+    without an end time counts if it starts within :data:`START_TIME_TOLERANCE`.
+    """
+    by_co, by_name, by_subject = {}, {}, defaultdict(list)
     for rec in records:
         for co_id in _code_ocean_ids(rec):
             by_co[co_id] = rec
-        start = _record_start(rec)
+        by_name[rec.get("name")] = rec
+        start, end = _record_interval(rec)
         sid = str((rec.get("subject") or {}).get("subject_id") or "")
         if start is not None and sid:
-            by_subject[sid].append((start, rec))
+            by_subject[sid].append((start, end, rec))
 
     rows = []
     for s in sessions.to_dict("records"):
-        rec, method = None, None
+        rec, method, near, overlap = None, None, [], []
         if s["institute"] == "AIND":
+            near, overlap = _session_candidates(s, by_subject.get(s["subject_id"], []))
             if isinstance(s["co_asset_id"], str) and s["co_asset_id"] in by_co:
                 rec, method = by_co[s["co_asset_id"]], "co_asset_id"
-            else:
-                start = pd.to_datetime(str(s["session_start_time"])[:19], errors="coerce")
-                if not pd.isna(start):
-                    near = [(abs(t - start), r) for t, r in by_subject.get(s["subject_id"], [])]
-                    near = [x for x in near if x[0] <= START_TIME_TOLERANCE]
-                    if near:
-                        rec, method = min(near, key=lambda x: x[0])[1], "start_time"
+            elif near:  # prefer the behavior asset over e.g. an ecephys one, then the closest
+                rec = min(near, key=lambda x: (not str(x[1].get("name")).startswith("behavior"),
+                                               x[0]))[1]
+                method = "start_time"
+        modalities = set()
+        if rec is not None:
+            raw = by_name.get(str(rec.get("name")).split("_processed_")[0])
+            for r in [rec, raw] + [r for _, r in near] + overlap:
+                modalities |= _modalities(r)
         desc = (rec or {}).get("data_description") or {}
-        modalities = {m.get("abbreviation") for m in desc.get("modality") or []
-                      if isinstance(m, dict)}
         investigators = [i.get("name") if isinstance(i, dict) else str(i)
                          for i in desc.get("investigators") or []]
         rows.append({
