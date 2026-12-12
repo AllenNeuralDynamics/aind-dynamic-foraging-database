@@ -212,6 +212,7 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(subj.loc[("AIND", "100"), "genotype"],
                          "Dbh-Cre-KI/wt;Ai14(RCL-tdT)/wt")  # newest record wins
         self.assertEqual(subj.loc[("AIND", "100"), "metadata_source"], "docdb")
+        self.assertFalse({"raw_subject_json", "raw_procedures_json"} & set(subj.columns))
         self.assertEqual(subj.loc[("AIND", "200"), "sex"], "Female")
         self.assertEqual(subj.loc[("AIND", "300"), "metadata_source"], "metadata_service")
         self.assertEqual(subj.loc[("AIND", "300"), "procedures_source"], "metadata_service")

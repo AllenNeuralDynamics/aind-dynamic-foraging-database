@@ -288,7 +288,9 @@ sessions["age_days"] = (pd.to_datetime(sessions.session_date)
 - **Join mice on `(institute, subject_id)`, never `subject_id` alone:** Janelia and Allen ids
   overlap. Janelia mice have no metadata (`metadata_source == "missing"`).
 - `metadata_source` / `procedures_source` say where each mouse's values came from (`docdb`,
-  `metadata_service`, `missing`); `raw_subject_json` / `raw_procedures_json` keep the full records.
+  `metadata_service`, `missing`). `procedure_table.raw_step_json` keeps each full surgery step
+  (volumes, titers, coordinates). Whole subject / procedures records are not kept, since they
+  name surgeons and staff ids; query docDB for those.
 - `session_metadata.docdb_link` says how the session was matched to docDB (`co_asset_id`,
   `start_time` within 2 min, or null). `has_fib` / `has_behavior_videos` / `has_ecephys` come from
   docDB and replace the session table's `has_video` / `has_ephys`. `trainer_normalized` merges
